@@ -143,8 +143,13 @@ func vmessInteropGoEnv() []string {
 
 func startVMessInteropV2Ray(t *testing.T, v2rayBin string, config []byte, release func(), waitAddr string) {
 	t.Helper()
+	startVMessInteropServer(t, v2rayBin, []string{"run", "-format=jsonv5"}, config, release, waitAddr)
+}
+
+func startVMessInteropServer(t *testing.T, bin string, args []string, config []byte, release func(), waitAddr string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, v2rayBin, "run", "-format=jsonv5")
+	cmd := exec.CommandContext(ctx, bin, args...)
 	var output bytes.Buffer
 	cmd.Stdin = bytes.NewReader(config)
 	cmd.Stdout = &output
@@ -173,7 +178,7 @@ func startVMessInteropV2Ray(t *testing.T, v2rayBin string, config []byte, releas
 		case err := <-done:
 			waited = true
 			require.NoError(t, err, output.String())
-			t.Fatalf("v2ray exited before interop test started\n%s", output.String())
+			t.Fatalf("%s exited before interop test started\n%s", filepath.Base(bin), output.String())
 		case <-time.After(300 * time.Millisecond):
 		}
 		return
@@ -185,7 +190,7 @@ func startVMessInteropV2Ray(t *testing.T, v2rayBin string, config []byte, releas
 		case err := <-done:
 			waited = true
 			require.NoError(t, err, output.String())
-			t.Fatalf("v2ray exited before listening on %s\n%s", waitAddr, output.String())
+			t.Fatalf("%s exited before listening on %s\n%s", filepath.Base(bin), waitAddr, output.String())
 		default:
 		}
 		conn, err := net.DialTimeout("tcp", waitAddr, 100*time.Millisecond)
@@ -195,7 +200,8 @@ func startVMessInteropV2Ray(t *testing.T, v2rayBin string, config []byte, releas
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("v2ray did not listen on %s\n%s", waitAddr, output.String())
+	// Cleanup logs the buffer after cmd.Wait has stopped writing to it.
+	t.Fatalf("%s did not listen on %s", filepath.Base(bin), waitAddr)
 }
 
 func vmessInteropBaseConfig() map[string]any {

@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package fragment
 
@@ -32,29 +32,46 @@ func TestParseOOB(t *testing.T) {
 }
 
 // oobServer accepts one connection and returns everything it reads from it.
-func oobServer(t *testing.T, inline bool) (addr string, result chan []byte) {
+func oobServer(t *testing.T, inline bool) (addr string, ready <-chan error, result chan []byte) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 	result = make(chan []byte, 1)
+	configured := make(chan error, 1)
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
+			configured <- err
 			close(result)
 			return
 		}
 		defer conn.Close()
 		if inline { // keep the urgent bytes in the stream to see them
-			rawConn, _ := conn.(*net.TCPConn).SyscallConn()
-			_ = rawConn.Control(func(fd uintptr) {
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_OOBINLINE, 1)
-			})
+			rawConn, err := conn.(*net.TCPConn).SyscallConn()
+			if err != nil {
+				configured <- err
+				return
+			}
+			var optErr error
+			if err := rawConn.Control(func(fd uintptr) {
+				optErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_OOBINLINE, 1)
+			}); err != nil {
+				configured <- err
+				return
+			}
+			if optErr != nil {
+				configured <- optErr
+				return
+			}
 		}
+		// Connect can complete before Accept sets SO_OOBINLINE. Sending an
+		// urgent byte before then can exclude it from the inline read.
+		configured <- nil
 		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 		data, _ := io.ReadAll(conn)
 		result <- data
 	}()
-	return ln.Addr().String(), result
+	return ln.Addr().String(), configured, result
 }
 
 func TestOOBConn(t *testing.T) {
@@ -62,10 +79,11 @@ func TestOOBConn(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, inline := range []bool{false, true} {
-		addr, result := oobServer(t, inline)
+		addr, ready, result := oobServer(t, inline)
 		// the conn of the real dialer must be usable
 		raw, err := dialer.DialContext(context.Background(), "tcp", addr)
 		require.NoError(t, err)
+		require.NoError(t, <-ready)
 		conn := NewOOBConn(raw, steps)
 		oobConn, ok := conn.(*OOBConn)
 		require.True(t, ok, "%T", conn)
@@ -98,10 +116,11 @@ func TestOOBConnNotSocket(t *testing.T) {
 	// through the dialer with fragment on top
 	config, err := ParseConfig(Options{Packets: "1", Length: "2", Interval: "0"})
 	require.NoError(t, err)
-	addr, result := oobServer(t, true)
+	addr, ready, result := oobServer(t, true)
 	d := NewDialer(dialer.NewDialer(), config, []OOBStep{{Byte: 'x'}, {Byte: 'y'}})
 	conn, err := d.DialContext(context.Background(), "tcp", addr)
 	require.NoError(t, err)
+	require.NoError(t, <-ready)
 	_, err = conn.Write([]byte("abcd"))
 	require.NoError(t, err)
 	time.Sleep(50 * time.Millisecond)
